@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="DriverKarma sample" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Sample drive, Kitchener</name>
+    <trkseg>
+      <trkpt lat="43.4516" lon="-80.4925"><ele>330</ele><time>2026-11-18T08:00:00Z</time></trkpt>
+      <trkpt lat="43.4530" lon="-80.4900"><ele>331</ele><time>2026-11-18T08:05:00Z</time></trkpt>
+      <trkpt lat="43.4555" lon="-80.4870"><ele>332</ele><time>2026-11-18T08:10:00Z</time></trkpt>
+      <trkpt lat="43.4580" lon="-80.4840"><ele>333</ele><time>2026-11-18T08:15:00Z</time></trkpt>
+      <trkpt lat="43.4600" lon="-80.4810"><ele>334</ele><time>2026-11-18T08:20:00Z</time></trkpt>
+      <trkpt lat="43.4625" lon="-80.4780"><ele>335</ele><time>2026-11-18T08:25:00Z</time></trkpt>
+      <trkpt lat="43.4650" lon="-80.4750"><ele>336</ele><time>2026-11-18T08:30:00Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>
