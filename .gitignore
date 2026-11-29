@@ -228,3 +228,5 @@ __marimo__/
 # OS-specific desktop files
 desktop.ini
 .DS_Store
+# Uploaded GPX tracks (saved by POST /users/{user_id}/drives)
+uploads/
