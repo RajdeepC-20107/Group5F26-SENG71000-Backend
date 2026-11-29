@@ -25,6 +25,8 @@ Listed in `requirements.txt` and installed in step 2 below.
 | `supabase`          | Python client for the Supabase database |
 | `python-dotenv`     | Loads secrets from the `.env` file      |
 | `bcrypt`            | Hashes and checks passwords             |
+| `python-multipart`  | Lets FastAPI receive file uploads       |
+| `defusedxml`        | Reads uploaded GPX files safely         |
 | `pytest`            | Runs normal and endpoint tests          |
 
 ## Setup
