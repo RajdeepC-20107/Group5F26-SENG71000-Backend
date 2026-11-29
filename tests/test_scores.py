@@ -21,9 +21,25 @@ def test_get_scores_nonexistent_user(client: TestClient):
     assert response.status_code == 404
 
 
-def test_get_scores_nothing_graded(client: TestClient):
-    response = client.get("/users/2/scores")
-    assert response.status_code == 200
+import uuid
 
-    scores = response.json()
-    assert len(scores) == 0
+from db import supabase
+
+
+def test_get_scores_nothing_graded(client: TestClient):
+    # A brand-new user can't have any drives, whatever else is in the shared database
+    tag = uuid.uuid4().hex[:12]
+    user = supabase.table("Users").insert({
+        "username": f"test-{tag}",
+        "driver_license_number": f"TEST-{tag}",
+        "password_hash": "not-a-real-hash",
+        "full_name": "Temporary Test User",
+        "profile_score": 100,
+    }).execute().data[0]
+
+    try:
+        response = client.get(f"/users/{user['user_id']}/scores")
+        assert response.status_code == 200
+        assert response.json() == []
+    finally:
+        supabase.table("Users").delete().eq("user_id", user["user_id"]).execute()
