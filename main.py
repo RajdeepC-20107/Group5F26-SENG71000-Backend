@@ -1,6 +1,14 @@
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
 import bcrypt
-from fastapi import FastAPI, HTTPException
-from pydantic import AwareDatetime, BaseModel, model_validator
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.exceptions import RequestValidationError
+from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
+from xml.etree.ElementTree import ParseError
 from db import supabase
 from scoring import PenaltyType, calculate_score
 
@@ -70,26 +78,87 @@ def login(req: LoginRequest):
     else:
         raise HTTPException(status_code=500)
 
-"""Receives a finished drive from the app, scores it and saves it"""
+"""Receives a finished drive from the app as a GPX file, scores it and saves it"""
+
+# Uploaded GPX files are saved here as uploads/tracks/<user_id>/<random name>.gpx
+UPLOAD_DIR = Path("uploads")
+TRACKS_DIR = UPLOAD_DIR / "tracks"
+MAX_GPX_BYTES = 20 * 1024 * 1024  # 20 MB is several hours of 1-second GPS points
+CHUNK_BYTES = 1024 * 1024
+
 
 class PenaltyUpload(BaseModel):
     occurred_at: AwareDatetime
     penalty_type: PenaltyType
 
-class DriveUpload(BaseModel):
-    start_time: AwareDatetime
-    end_time: AwareDatetime
-    track_object: str | None = None
-    penalties: list[PenaltyUpload] = []
 
-    @model_validator(mode="after")
-    def check_times(self):
-        if self.end_time <= self.start_time:
-            raise ValueError("end_time must be after start_time")
-        for p in self.penalties:
-            if not self.start_time <= p.occurred_at <= self.end_time:
-                raise ValueError("Every penalty's occurred_at must be between start_time and end_time")
-        return self
+penalty_list = TypeAdapter(list[PenaltyUpload])
+
+
+def _localname(tag: str) -> str:
+    """'{http://www.topografix.com/GPX/1/1}trkpt' -> 'trkpt' (works for GPX 1.0 and 1.1)"""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _parse_gpx_time(text: str) -> datetime:
+    # GPX times are UTC, usually written with a trailing Z, which Python 3.10 can't parse
+    value = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def parse_gpx_times(path: Path) -> tuple[datetime, datetime] | None:
+    """Return (start, end) of the track points in a GPX file, or None if no point has a time.
+    Raises ValueError if the file isn't valid GPX."""
+    times: list[datetime] = []
+    saw_gpx_root = False
+    try:
+        for event, element in SafeET.iterparse(path, events=("start", "end")):
+            name = _localname(element.tag)
+            if event == "start":
+                if not saw_gpx_root and name != "gpx":
+                    raise ValueError("File is not GPX (root element must be <gpx>)")
+                saw_gpx_root = True
+                continue
+            if name != "trkpt":
+                continue
+            for child in element:
+                if _localname(child.tag) == "time" and child.text and child.text.strip():
+                    times.append(_parse_gpx_time(child.text))
+            element.clear()
+    except (ParseError, DefusedXmlException) as e:
+        raise ValueError(f"File is not valid GPX: {e}") from e
+
+    if not times:
+        return None
+    return min(times), max(times)
+
+
+async def save_upload(file: UploadFile, destination: Path) -> int:
+    """Stream the upload to disk in chunks; stops and raises 413 if it's too big."""
+    size = 0
+    with destination.open("wb") as buffer:
+        while chunk := await file.read(CHUNK_BYTES):
+            size += len(chunk)
+            if size > MAX_GPX_BYTES:
+                raise HTTPException(status_code=413, detail=f"GPX file is larger than {MAX_GPX_BYTES // (1024 * 1024)} MB")
+            buffer.write(chunk)
+    return size
+
+
+def parse_penalties(raw: str | None) -> list[PenaltyUpload]:
+    """The penalties form field is a JSON list, e.g. [{"occurred_at": "...Z", "penalty_type": "hard_brake"}]"""
+    if raw is None or not raw.strip():
+        return []
+    try:
+        return penalty_list.validate_json(raw)
+    except ValidationError as e:
+        # Same 422 shape FastAPI gives for any other invalid field, pointed at the penalties field
+        raise RequestValidationError(
+            [{**err, "loc": ("body", "penalties", *err["loc"])} for err in e.errors(include_url=False)]
+        )
+
 
 def delete_drive(track_id, score_id):
     """Best-effort removal of a partly saved drive so a failed upload leaves nothing behind.
@@ -98,12 +167,14 @@ def delete_drive(track_id, score_id):
     if score_id is not None:
         steps.append(("Penalties", "driving_score_id", score_id))
         steps.append(("DriverScores", "score_id", score_id))
-    steps.append(("Tracks", "track_id", track_id))
+    if track_id is not None:
+        steps.append(("Tracks", "track_id", track_id))
     for table, column, value in steps:
         try:
             supabase.table(table).delete().eq(column, value).execute()
         except Exception:
             pass
+
 
 def update_profile_score(user_id: int):
     """Sets the user's profile_score to the average of all their drive scores"""
@@ -114,8 +185,13 @@ def update_profile_score(user_id: int):
     supabase.table("Users").update({"profile_score": profile_score}).eq("user_id", user_id).execute()
     return profile_score
 
+
 @app.post("/users/{user_id}/drives", status_code=201)
-def upload_drive(user_id: int, drive: DriveUpload):
+async def upload_drive(
+    user_id: int,
+    file: UploadFile = File(..., description="The drive's GPX file"),
+    penalties: str | None = Form(None, description="JSON list of penalty events the app detected"),
+):
     user = (
         supabase.table("Users")
         .select("user_id")
@@ -127,36 +203,72 @@ def upload_drive(user_id: int, drive: DriveUpload):
     if not user.data:
         raise HTTPException(status_code=404, detail="User not found")
 
-    score, notes = calculate_score(p.penalty_type for p in drive.penalties)
+    penalty_events = parse_penalties(penalties)
 
-    track_row = {
-        "start_time": drive.start_time.isoformat(),
-        "end_time": drive.end_time.isoformat(),
-    }
-    if drive.track_object is not None:
-        track_row["track_object"] = drive.track_object
-    track = supabase.table("Tracks").insert(track_row).execute().data[0]
+    # Never use the client's filename on disk: it could contain ../ or clash with another drive
+    user_dir = TRACKS_DIR / str(user_id)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    destination = user_dir / f"{uuid.uuid4().hex}.gpx"
 
-    score_id = None
+    track_id = score_id = None
     try:
-        score_row = supabase.table("DriverScores").insert({
-            "user_id": user_id,
-            "track_id": track["track_id"],
-            "score": score,
-            "scoring_notes": notes,
-        }).execute().data[0]
-        score_id = score_row["score_id"]
+        size = await save_upload(file, destination)
+        if size == 0:
+            raise HTTPException(status_code=422, detail="GPX file is empty")
 
-        if drive.penalties:
-            supabase.table("Penalties").insert([
-                {"driving_score_id": score_id,
-                 "occurred_at": p.occurred_at.isoformat(),
-                 "penalty_type": p.penalty_type}
-                for p in drive.penalties
-            ]).execute()
-    except Exception:
-        delete_drive(track["track_id"], score_id)
-        raise HTTPException(status_code=500, detail="Could not save the drive")
+        try:
+            time_range = parse_gpx_times(destination)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        if time_range is None:
+            raise HTTPException(status_code=422, detail="GPX file has no track points with a <time>")
+        start_time, end_time = time_range
+        if end_time <= start_time:
+            raise HTTPException(status_code=422, detail="GPX track must cover more than one moment in time")
+
+        for p in penalty_events:
+            if not start_time <= p.occurred_at <= end_time:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Every penalty's occurred_at must be between the GPX track's first and last time",
+                )
+
+        score, _notes = calculate_score(p.penalty_type for p in penalty_events)
+
+        try:
+            track = supabase.table("Tracks").insert({
+                "start_time": start_time.isoformat(),
+                "end_time": end_time.isoformat(),
+                "track_object": destination.as_posix(),
+            }).execute().data[0]
+            track_id = track["track_id"]
+
+            # scoring_notes stay empty: they're only written if the driver appeals this score
+            # and the appeal is denied (a GPS glitch found on appeal means no notes at all)
+            score_row = supabase.table("DriverScores").insert({
+                "user_id": user_id,
+                "track_id": track_id,
+                "score": score,
+                "scoring_notes": None,
+            }).execute().data[0]
+            score_id = score_row["score_id"]
+
+            if penalty_events:
+                supabase.table("Penalties").insert([
+                    {"driving_score_id": score_id,
+                     "occurred_at": p.occurred_at.isoformat(),
+                     "penalty_type": p.penalty_type}
+                    for p in penalty_events
+                ]).execute()
+        except Exception:
+            delete_drive(track_id, score_id)
+            raise HTTPException(status_code=500, detail="Could not save the drive")
+    except BaseException:
+        # Any failure above means the drive wasn't saved, so don't keep its file either
+        destination.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
 
     # The drive is already saved, so a failure here must not make the app retry and upload it twice
     try:
@@ -166,8 +278,11 @@ def upload_drive(user_id: int, drive: DriveUpload):
 
     return {
         "score_id": score_id,
-        "track_id": track["track_id"],
+        "track_id": track_id,
         "score": score,
-        "scoring_notes": notes,
+        "start_time": start_time,
+        "end_time": end_time,
+        "track_object": destination.as_posix(),
+        "size": size,
         "profile_score": profile_score,
     }
