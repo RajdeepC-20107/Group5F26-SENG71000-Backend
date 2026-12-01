@@ -1,10 +1,10 @@
 
-name: Deploy master branch
+name: Deploy main branch
 
 on:
   push:
     branches:
-      - master
+      - main
 
   workflow_dispatch:
 
@@ -30,13 +30,13 @@ jobs:
 
             cd /var/www/driverkarma.anton2319.ru
 
-            git fetch origin master
-            git reset --hard origin/master
+            git fetch origin main
+            git reset --hard origin/main
 
             .venv/bin/pip install --upgrade pip
             .venv/bin/pip install -r requirements.txt
 
-            sudo systemctl restart seng71000-driverkarma.service
+            sudo -n /usr/bin/systemctl restart seng71000-driverkarma.service
 
             sleep 10
-            sudo systemctl is-active --quiet seng71000-driverkarma.service
+            sudo -n /usr/bin/systemctl is-active --quiet seng71000-driverkarma.service
