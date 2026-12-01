@@ -36,7 +36,7 @@ jobs:
             .venv/bin/pip install --upgrade pip
             .venv/bin/pip install -r requirements.txt
 
-            sudo systemctl restart seng71000-driverkarma.service
+            systemctl restart seng71000-driverkarma.service
 
             sleep 10
-            sudo systemctl is-active --quiet seng71000-driverkarma.service
+            systemctl is-active --quiet seng71000-driverkarma.service
