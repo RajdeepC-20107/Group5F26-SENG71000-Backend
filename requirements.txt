@@ -6,3 +6,4 @@ bcrypt
 python-multipart
 defusedxml
 pytest
+pydantic

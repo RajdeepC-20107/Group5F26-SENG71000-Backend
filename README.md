@@ -28,6 +28,7 @@ Listed in `requirements.txt` and installed in step 2 below.
 | `python-multipart`  | Lets FastAPI receive file uploads       |
 | `defusedxml`        | Reads uploaded GPX files safely         |
 | `pytest`            | Runs normal and endpoint tests          |
+| `pydantic`          | Ensures incoming data matches formats   |
 
 ## Setup
 
