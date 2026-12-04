@@ -12,7 +12,7 @@ class DriverScoreDAO:
         result = (
             self.client.table("DriverScores")
             .select("score_id, score, scoring_notes, "
-                    "Tracks(start_time, end_time, track_object), "
+                    "Tracks(start_time, end_time, track_object, distance_m), "
                     "Penalties(occurred_at, penalty_type)")
             .eq("user_id", user_id)
             .execute()

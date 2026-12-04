@@ -27,9 +27,13 @@ def gpx(points: list[str]) -> bytes:
     ).encode()
 
 
-def upload(client: TestClient, user_id=1, content: bytes | None = None, penalties=None, filename="drive.gpx"):
+def upload(
+    client: TestClient, user_id=1, content: bytes | None = None, penalties=None, filename="drive.gpx", distance_m=None
+):
     files = {"file": (filename, content if content is not None else SAMPLE_GPX.read_bytes(), "application/gpx+xml")}
     data = {} if penalties is None else {"penalties": penalties if isinstance(penalties, str) else json.dumps(penalties)}
+    if distance_m is not None:
+        data["distance_m"] = str(distance_m)
     return client.post(f"/users/{user_id}/drives", files=files, data=data)
 
 
@@ -84,6 +88,50 @@ def test_upload_drive(client: TestClient):
         if response.status_code == 201:
             remove_drive(body)
         restore_profile_score(1, original_profile_score)
+
+
+def test_upload_drive_with_distance(client: TestClient):
+    original_profile_score = profile_score()
+
+    response = upload(client, penalties=[], distance_m=12450.5)
+    body = response.json()
+
+    try:
+        assert response.status_code == 201
+        assert body["distance_m"] == 12450.5
+
+        # The distance is saved with the track and comes back in the scores endpoint
+        scores = client.get("/users/1/scores").json()
+        uploaded = [s for s in scores if s["score_id"] == body["score_id"]]
+        assert uploaded[0]["Tracks"]["distance_m"] == 12450.5
+    finally:
+        if response.status_code == 201:
+            remove_drive(body)
+        restore_profile_score(1, original_profile_score)
+
+
+def test_upload_drive_without_distance(client: TestClient):
+    original_profile_score = profile_score()
+
+    response = upload(client, penalties=[])
+    body = response.json()
+
+    try:
+        assert response.status_code == 201
+        assert body["distance_m"] is None
+
+        scores = client.get("/users/1/scores").json()
+        uploaded = [s for s in scores if s["score_id"] == body["score_id"]]
+        assert uploaded[0]["Tracks"]["distance_m"] is None
+    finally:
+        if response.status_code == 201:
+            remove_drive(body)
+        restore_profile_score(1, original_profile_score)
+
+
+def test_upload_drive_negative_distance(client: TestClient):
+    response = upload(client, penalties=[], distance_m=-5)
+    assert response.status_code == 422
 
 
 def test_get_track_url(client: TestClient):

@@ -41,7 +41,9 @@ class DriveService:
         self.storage = storage or TrackStorage()
         self.parser = parser or GpxParser()
 
-    async def upload_drive(self, user_id: int, file, penalties_json: str | None) -> SavedDrive:
+    async def upload_drive(
+        self, user_id: int, file, penalties_json: str | None, distance_m: float | None = None
+    ) -> SavedDrive:
         if not self.users.exists(user_id):
             raise ServiceError(404, "User not found")
 
@@ -86,7 +88,7 @@ class DriveService:
                     raise ServiceError(500, "Could not save the drive")
 
                 try:
-                    track_id = self.tracks.insert(start_time, end_time, object_key)
+                    track_id = self.tracks.insert(start_time, end_time, object_key, distance_m)
                     score_id = self.scores.insert(user_id, track_id, score)
                     self.penalties.insert_many(score_id, penalty_events)
                 except Exception:
@@ -115,6 +117,7 @@ class DriveService:
             start_time=start_time,
             end_time=end_time,
             track_object=object_key,
+            distance_m=distance_m,
             size=size,
             profile_score=profile_score,
         )

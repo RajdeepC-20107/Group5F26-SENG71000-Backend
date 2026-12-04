@@ -12,9 +12,10 @@ async def upload_drive(
     user_id: int,
     file: UploadFile = File(..., description="The drive's GPX file"),
     penalties: str | None = Form(None, description="JSON list of penalty events the app detected"),
+    distance_m: float | None = Form(None, ge=0, description="How far the drive went in metres, measured by the app"),
 ):
     """Upload a finished drive; the backend scores it and saves the track, score and penalties"""
-    saved = await drive_service.upload_drive(user_id, file, penalties)
+    saved = await drive_service.upload_drive(user_id, file, penalties, distance_m)
     return saved.to_response()
 
 
