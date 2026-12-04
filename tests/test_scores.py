@@ -23,7 +23,7 @@ def test_get_scores_nonexistent_user(client: TestClient):
 
 import uuid
 
-from db import supabase
+from driverkarma.database import supabase
 
 
 def test_get_scores_nothing_graded(client: TestClient):
