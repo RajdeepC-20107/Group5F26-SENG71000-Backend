@@ -110,6 +110,36 @@ Press `Ctrl+C` in the terminal to stop the server. Restart it after changing `.e
 > `venv/bin/python -m uvicorn main:app --reload` (macOS/Linux) or
 > `venv\Scripts\python -m uvicorn main:app --reload` (Windows).
 
+## Project structure
+The code is split into layers that match the system design. Each layer only calls the one below it.
+
+```
+main.py                     Entry point: creates the FastAPI app and plugs in the controllers
+driverkarma/
+├── config.py               Settings from .env (Supabase keys, bucket name, upload size limit)
+├── database.py             The one Supabase client every DAO shares
+├── controllers/            Receive HTTP requests and return responses
+│   ├── login_controller.py     POST /login
+│   ├── score_controller.py     GET  /users/{user_id}/scores
+│   └── drive_controller.py     POST /users/{user_id}/drives, GET /users/{user_id}/drives/{track_id}/url
+├── services/               The use case logic
+│   ├── auth_service.py         Logging in with a username or driver's licence number
+│   ├── score_history_service.py  A user's scores with their tracks and penalties
+│   ├── drive_service.py        Get and save driving score: checks, scores and saves an uploaded drive
+│   ├── gpx_parser.py           Reads a drive's start and end time from its GPX file
+│   ├── scoring.py              Penalty weights and the score calculation
+│   ├── password_hasher.py      bcrypt password checks
+│   └── errors.py               ServiceError, turned into an HTTP error response in main.py
+├── daos/                   The only code that talks to Supabase
+│   ├── user_dao.py             Users table
+│   ├── track_dao.py            Tracks table
+│   ├── driver_score_dao.py     DriverScores table
+│   ├── penalty_dao.py          Penalties table
+│   └── track_storage.py        GPX files in the Storage bucket
+└── models/                 Shapes of the data passed between the layers
+    ├── user.py, login.py, penalty.py, drive.py
+```
+
 ## Endpoints
 | Method | Path | Description |
 |---|---|---|
@@ -120,7 +150,7 @@ Press `Ctrl+C` in the terminal to stop the server. Restart it after changing `.e
 
 ### Uploading a drive
 The app sends the GPX file and the penalty events it detected as `multipart/form-data`.
-The backend calculates the score (rules in `scoring.py`), stores the GPX in Supabase Storage
+The backend calculates the score (rules in `driverkarma/services/scoring.py`), stores the GPX in Supabase Storage
 and saves the track, score and penalties.
 
 ```bash

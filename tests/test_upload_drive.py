@@ -3,8 +3,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from db import STORAGE_BUCKET, supabase
-from scoring import MAX_SCORE, PENALTY_WEIGHTS
+from driverkarma.config import STORAGE_BUCKET
+from driverkarma.database import supabase
+from driverkarma.services.scoring import MAX_SCORE, PENALTY_WEIGHTS
 
 # Same test data assumptions as test_scores.py:
 # a user with user_id of 1 exists, and no user exists with user_id -1
