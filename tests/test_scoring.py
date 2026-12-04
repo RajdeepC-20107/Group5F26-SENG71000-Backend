@@ -2,7 +2,7 @@ from typing import get_args
 
 import pytest
 
-from scoring import MAX_SCORE, PENALTY_LABELS, PENALTY_WEIGHTS, PenaltyType, calculate_score
+from driverkarma.services.scoring import MAX_SCORE, PENALTY_LABELS, PENALTY_WEIGHTS, PenaltyType, calculate_score
 
 
 def test_penalty_type_lists_match():
