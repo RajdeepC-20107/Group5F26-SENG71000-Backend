@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from db import supabase
+from db import STORAGE_BUCKET, supabase
 from scoring import MAX_SCORE, PENALTY_WEIGHTS
 
 # Same test data assumptions as test_scores.py:
@@ -32,10 +32,28 @@ def upload(client: TestClient, user_id=1, content: bytes | None = None, penaltie
     return client.post(f"/users/{user_id}/drives", files=files, data=data)
 
 
+def stored_objects(prefix: str) -> list[dict]:
+    return supabase.storage.from_(STORAGE_BUCKET).list(prefix)
+
+
+def remove_drive(body: dict) -> None:
+    """Remove a drive made by a test so the shared database and bucket stay as they were"""
+    supabase.table("Penalties").delete().eq("driving_score_id", body["score_id"]).execute()
+    supabase.table("DriverScores").delete().eq("score_id", body["score_id"]).execute()
+    supabase.table("Tracks").delete().eq("track_id", body["track_id"]).execute()
+    supabase.storage.from_(STORAGE_BUCKET).remove([body["track_object"]])
+
+
+def profile_score(user_id: int = 1) -> int:
+    return supabase.table("Users").select("profile_score").eq("user_id", user_id).execute().data[0]["profile_score"]
+
+
+def restore_profile_score(user_id: int, value: int) -> None:
+    supabase.table("Users").update({"profile_score": value}).eq("user_id", user_id).execute()
+
+
 def test_upload_drive(client: TestClient):
-    original_profile_score = (
-        supabase.table("Users").select("profile_score").eq("user_id", 1).execute().data[0]["profile_score"]
-    )
+    original_profile_score = profile_score()
 
     response = upload(client, penalties=PENALTIES)
     body = response.json()
@@ -48,7 +66,11 @@ def test_upload_drive(client: TestClient):
         # Drive times come from the GPX file, not from the client
         assert body["start_time"].startswith("2026-11-18T08:00:00")
         assert body["end_time"].startswith("2026-11-18T08:30:00")
-        assert Path(body["track_object"]).is_file()
+
+        # The GPX is stored in the bucket, not on this machine's disk
+        assert body["track_object"].startswith("tracks/1/")
+        object_name = body["track_object"].rsplit("/", 1)[-1]
+        assert object_name in [obj["name"] for obj in stored_objects("tracks/1")]
 
         # The new drive shows up in the existing scores endpoint, without scoring notes
         scores = client.get("/users/1/scores").json()
@@ -58,13 +80,50 @@ def test_upload_drive(client: TestClient):
         assert uploaded[0]["Tracks"]["track_object"] == body["track_object"]
         assert len(uploaded[0]["Penalties"]) == 2
     finally:
-        # Remove the test drive so the shared database stays as it was
         if response.status_code == 201:
-            supabase.table("Penalties").delete().eq("driving_score_id", body["score_id"]).execute()
-            supabase.table("DriverScores").delete().eq("score_id", body["score_id"]).execute()
-            supabase.table("Tracks").delete().eq("track_id", body["track_id"]).execute()
-            Path(body["track_object"]).unlink(missing_ok=True)
-        supabase.table("Users").update({"profile_score": original_profile_score}).eq("user_id", 1).execute()
+            remove_drive(body)
+        restore_profile_score(1, original_profile_score)
+
+
+def test_get_track_url(client: TestClient):
+    original_profile_score = profile_score()
+
+    response = upload(client, penalties=[])
+    body = response.json()
+
+    try:
+        assert response.status_code == 201
+
+        url_response = client.get(f"/users/1/drives/{body['track_id']}/url")
+        assert url_response.status_code == 200
+
+        payload = url_response.json()
+        assert payload["expires_in"] == 3600
+        assert payload["url"].startswith("http")
+        assert body["track_object"] in payload["url"]
+    finally:
+        if response.status_code == 201:
+            remove_drive(body)
+        restore_profile_score(1, original_profile_score)
+
+
+def test_get_track_url_other_user(client: TestClient):
+    original_profile_score = profile_score()
+
+    response = upload(client, penalties=[])
+    body = response.json()
+
+    try:
+        assert response.status_code == 201
+        assert client.get(f"/users/-1/drives/{body['track_id']}/url").status_code == 404
+    finally:
+        if response.status_code == 201:
+            remove_drive(body)
+        restore_profile_score(1, original_profile_score)
+
+
+def test_get_track_url_unknown_track(client: TestClient):
+    assert client.get("/users/1/drives/-1/url").status_code == 404
 
 
 def test_upload_drive_nonexistent_user(client: TestClient):

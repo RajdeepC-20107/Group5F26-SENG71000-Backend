@@ -1,3 +1,5 @@
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
 from xml.etree.ElementTree import ParseError
-from db import supabase
+from db import delete_track, signed_track_url, supabase, upload_track
 from scoring import PenaltyType, calculate_score
 
 app = FastAPI()
@@ -80,11 +82,12 @@ def login(req: LoginRequest):
 
 """Receives a finished drive from the app as a GPX file, scores it and saves it"""
 
-# Uploaded GPX files are saved here as uploads/tracks/<user_id>/<random name>.gpx
-UPLOAD_DIR = Path("uploads")
-TRACKS_DIR = UPLOAD_DIR / "tracks"
-MAX_GPX_BYTES = 20 * 1024 * 1024  # 20 MB is several hours of 1-second GPS points
+# Uploaded GPX files are saved in Supabase Storage as tracks/<user_id>/<random name>.gpx.
+# Vercel caps request bodies at 4.5 MB, so the default leaves room for the multipart
+# overhead and the penalties field. Raise MAX_GPX_BYTES on a server without that cap.
+MAX_GPX_BYTES = int(os.environ.get("MAX_GPX_BYTES", 4 * 1024 * 1024))
 CHUNK_BYTES = 1024 * 1024
+TRACK_URL_EXPIRES_IN = 3600  # signed download links are valid for one hour
 
 
 class PenaltyUpload(BaseModel):
@@ -176,6 +179,15 @@ def delete_drive(track_id, score_id):
             pass
 
 
+def remove_track_object(key: str):
+    """Best-effort removal of an uploaded GPX file, so a failed save leaves no orphan behind.
+    Deleting a file that was never uploaded is harmless."""
+    try:
+        delete_track(key)
+    except Exception:
+        pass
+
+
 def update_profile_score(user_id: int):
     """Sets the user's profile_score to the average of all their drive scores"""
     scores = supabase.table("DriverScores").select("score").eq("user_id", user_id).execute().data
@@ -205,67 +217,78 @@ async def upload_drive(
 
     penalty_events = parse_penalties(penalties)
 
-    # Never use the client's filename on disk: it could contain ../ or clash with another drive
-    user_dir = TRACKS_DIR / str(user_id)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    destination = user_dir / f"{uuid.uuid4().hex}.gpx"
-
+    # Never use the client's filename: it could contain ../ or clash with another drive.
+    # Vercel only allows writes to the temp dir, so the file is staged there while it's
+    # parsed and then stored permanently in Supabase Storage.
+    object_key = f"tracks/{user_id}/{uuid.uuid4().hex}.gpx"
     track_id = score_id = None
+    uploaded = False
     try:
-        size = await save_upload(file, destination)
-        if size == 0:
-            raise HTTPException(status_code=422, detail="GPX file is empty")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "drive.gpx"
+            size = await save_upload(file, destination)
+            if size == 0:
+                raise HTTPException(status_code=422, detail="GPX file is empty")
 
-        try:
-            time_range = parse_gpx_times(destination)
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e))
-        if time_range is None:
-            raise HTTPException(status_code=422, detail="GPX file has no track points with a <time>")
-        start_time, end_time = time_range
-        if end_time <= start_time:
-            raise HTTPException(status_code=422, detail="GPX track must cover more than one moment in time")
+            try:
+                time_range = parse_gpx_times(destination)
+            except ValueError as e:
+                raise HTTPException(status_code=422, detail=str(e))
+            if time_range is None:
+                raise HTTPException(status_code=422, detail="GPX file has no track points with a <time>")
+            start_time, end_time = time_range
+            if end_time <= start_time:
+                raise HTTPException(status_code=422, detail="GPX track must cover more than one moment in time")
 
-        for p in penalty_events:
-            if not start_time <= p.occurred_at <= end_time:
-                raise HTTPException(
-                    status_code=422,
-                    detail="Every penalty's occurred_at must be between the GPX track's first and last time",
-                )
+            for p in penalty_events:
+                if not start_time <= p.occurred_at <= end_time:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Every penalty's occurred_at must be between the GPX track's first and last time",
+                    )
 
-        score, _notes = calculate_score(p.penalty_type for p in penalty_events)
+            score, _notes = calculate_score(p.penalty_type for p in penalty_events)
 
-        try:
-            track = supabase.table("Tracks").insert({
-                "start_time": start_time.isoformat(),
-                "end_time": end_time.isoformat(),
-                "track_object": destination.as_posix(),
-            }).execute().data[0]
-            track_id = track["track_id"]
+            try:
+                upload_track(object_key, destination.read_bytes())
+                uploaded = True
+            except Exception:
+                raise HTTPException(status_code=500, detail="Could not save the drive")
 
-            # scoring_notes stay empty: they're only written if the driver appeals this score
-            # and the appeal is denied (a GPS glitch found on appeal means no notes at all)
-            score_row = supabase.table("DriverScores").insert({
-                "user_id": user_id,
-                "track_id": track_id,
-                "score": score,
-                "scoring_notes": None,
-            }).execute().data[0]
-            score_id = score_row["score_id"]
+            try:
+                track = supabase.table("Tracks").insert({
+                    "start_time": start_time.isoformat(),
+                    "end_time": end_time.isoformat(),
+                    "track_object": object_key,
+                }).execute().data[0]
+                track_id = track["track_id"]
 
-            if penalty_events:
-                supabase.table("Penalties").insert([
-                    {"driving_score_id": score_id,
-                     "occurred_at": p.occurred_at.isoformat(),
-                     "penalty_type": p.penalty_type}
-                    for p in penalty_events
-                ]).execute()
-        except Exception:
-            delete_drive(track_id, score_id)
-            raise HTTPException(status_code=500, detail="Could not save the drive")
+                # scoring_notes stay empty: they're only written if the driver appeals this score
+                # and the appeal is denied (a GPS glitch found on appeal means no notes at all)
+                score_row = supabase.table("DriverScores").insert({
+                    "user_id": user_id,
+                    "track_id": track_id,
+                    "score": score,
+                    "scoring_notes": None,
+                }).execute().data[0]
+                score_id = score_row["score_id"]
+
+                if penalty_events:
+                    supabase.table("Penalties").insert([
+                        {"driving_score_id": score_id,
+                         "occurred_at": p.occurred_at.isoformat(),
+                         "penalty_type": p.penalty_type}
+                        for p in penalty_events
+                    ]).execute()
+            except Exception:
+                delete_drive(track_id, score_id)
+                remove_track_object(object_key)
+                uploaded = False
+                raise HTTPException(status_code=500, detail="Could not save the drive")
     except BaseException:
         # Any failure above means the drive wasn't saved, so don't keep its file either
-        destination.unlink(missing_ok=True)
+        if uploaded:
+            remove_track_object(object_key)
         raise
     finally:
         await file.close()
@@ -282,7 +305,43 @@ async def upload_drive(
         "score": score,
         "start_time": start_time,
         "end_time": end_time,
-        "track_object": destination.as_posix(),
+        "track_object": object_key,
         "size": size,
         "profile_score": profile_score,
     }
+
+
+@app.get("/users/{user_id}/drives/{track_id}/url")
+def get_track_url(
+    user_id: int,
+    track_id: int,
+    expires_in: int = TRACK_URL_EXPIRES_IN,
+):
+    """A short-lived link the app can use to download a drive's GPX from the private bucket"""
+    expires_in = max(60, min(expires_in, 86400))
+
+    rows = (
+        supabase.table("DriverScores")
+        .select("track_id, Tracks(track_object)")
+        .eq("user_id", user_id)
+        .eq("track_id", track_id)
+        .limit(1)
+        .execute()
+        .data
+    )
+
+    if not rows:
+        raise HTTPException(status_code=404, detail="Drive not found")
+
+    track_object = (rows[0].get("Tracks") or {}).get("track_object")
+    if not track_object:
+        raise HTTPException(status_code=404, detail="Drive has no stored GPX file")
+
+    try:
+        url = signed_track_url(track_object, expires_in)
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not create a download link")
+    if not url:
+        raise HTTPException(status_code=500, detail="Could not create a download link")
+
+    return {"url": url, "expires_in": expires_in}

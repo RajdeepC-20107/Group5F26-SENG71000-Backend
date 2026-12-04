@@ -1,5 +1,7 @@
 
-name: Deploy main branch
+# Deploys the primary VPS over SSH. Vercel deploys the same commit separately
+# through its Git integration, so this job also acts as the fallback if the VPS is down.
+name: Deploy VPS (primary)
 
 on:
   push:
