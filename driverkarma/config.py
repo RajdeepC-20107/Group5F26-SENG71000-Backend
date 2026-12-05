@@ -13,7 +13,7 @@ SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"]
 STORAGE_BUCKET = os.environ.get("SUPABASE_BUCKET", "gpx-files")
 
 # Vercel caps request bodies at 4.5 MB, so the default leaves room for the multipart
-# overhead and the penalties field. Raise MAX_GPX_BYTES on a server without that cap.
+# overhead and the other form fields. Raise MAX_GPX_BYTES on a server without that cap.
 MAX_GPX_BYTES = int(os.environ.get("MAX_GPX_BYTES", 4 * 1024 * 1024))
 CHUNK_BYTES = 1024 * 1024
 
