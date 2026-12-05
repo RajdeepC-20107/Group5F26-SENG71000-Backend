@@ -9,12 +9,14 @@ How it works, in order:
   3. Throw away readings no car could produce; those are GPS glitches.
   4. Flag readings past a threshold, and only count a flag as an event when it lasts for
      several readings in a row, so one bad reading never becomes a penalty.
+  5. Speeding is punished by how fast AND how long: one event for each speed band held,
+     plus one more for every 30 seconds over the limit.
 
 PLACEHOLDER THRESHOLDS: the numbers below are a first draft for the team to tune.
 """
 
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from driverkarma.models.penalty import PenaltyEvent
 from driverkarma.services.gpx_parser import TrackPoint
@@ -22,13 +24,15 @@ from driverkarma.services.gpx_parser import TrackPoint
 # --- Cleaning the track -------------------------------------------------------------
 MAX_GAP_SECONDS = 5          # a longer pause between two points splits the drive
 SPEED_WINDOW = 1             # points on each side used to smooth the speed (about 2 seconds)
-MAX_PLAUSIBLE_SPEED_KMH = 200    # faster than this is a GPS glitch, not a car
+MAX_PLAUSIBLE_SPEED_KMH = 250    # faster than this is a GPS glitch (only hypercars go faster)
 MAX_PLAUSIBLE_ACCEL_MS2 = 8.0    # harder than this is a glitch (1 g is about 9.8 m/s²)
 
 # --- What counts as a penalty event ---------------------------------------------------
 HARD_BRAKE_MS2 = -3.5        # slowing down by 3.5 m/s every second (about 0.35 g)
 HARD_ACCEL_MS2 = 3.0         # speeding up by 3 m/s every second (about 0.3 g)
-SPEEDING_KMH = 100           # no speed-limit data in GPX, so a fixed cap for now
+# No speed-limit data in GPX, so fixed bands for now. The first band is the limit.
+SPEEDING_BANDS_KMH = (100, 120, 140, 160, 180, 200)  # each band held = one more speeding event
+SPEEDING_REPEAT_SECONDS = 30  # one more speeding event per 30 s spent over the limit
 MIN_READINGS = {             # how many readings in a row before it counts as one event
     "hard_brake": 2,
     "hard_acceleration": 2,
@@ -89,14 +93,13 @@ def readings(speeds: list[tuple[datetime, float]]) -> list[tuple[datetime, float
     return result
 
 
-def is_flagged(penalty_type: str, speed: float, accel: float) -> bool:
-    """Step 4: does this one reading cross the threshold for this penalty type?"""
+def is_flagged(penalty_type: str, accel: float) -> bool:
+    """Step 4: does this one reading cross the threshold for this penalty type?
+    (Speeding has its own function below, because it also looks at how fast and how long.)"""
     if penalty_type == "hard_brake":
         return accel <= HARD_BRAKE_MS2
     if penalty_type == "hard_acceleration":
         return accel >= HARD_ACCEL_MS2
-    if penalty_type == "speeding":
-        return speed * 3.6 > SPEEDING_KMH
     raise ValueError(f"No rule for {penalty_type}")
 
 
@@ -106,7 +109,7 @@ def find_events(penalty_type: str, rows: list[tuple[datetime, float, float] | No
     events = []
     run_start, run_length = None, 0
     for row in rows:
-        if row is not None and is_flagged(penalty_type, row[1], row[2]):
+        if row is not None and is_flagged(penalty_type, row[2]):
             if run_length == 0:
                 run_start = row[0]
             run_length += 1
@@ -114,6 +117,33 @@ def find_events(penalty_type: str, rows: list[tuple[datetime, float, float] | No
                 events.append(PenaltyEvent(occurred_at=run_start, penalty_type=penalty_type))
         else:
             run_length = 0
+    return events
+
+
+def find_speeding_events(rows: list[tuple[datetime, float, float] | None]) -> list[PenaltyEvent]:
+    """Step 5: speeding events for how fast and how long the driver sped.
+      - one event for every band in SPEEDING_BANDS_KMH they stayed over for MIN_READINGS readings,
+        timed at when they went over that band
+      - on the lowest band (the limit) only, one more event for every SPEEDING_REPEAT_SECONDS
+        they stayed over it
+    e.g. 150 km/h for 90 s: over 100, 120 and 140 (3 events) + 30 s, 60 s, 90 s over 100 (3 events) = 6"""
+    events = []
+    for band in SPEEDING_BANDS_KMH:
+        repeats = band == SPEEDING_BANDS_KMH[0]  # only the limit itself repeats over time
+        run_start, run_length, next_event_at = None, 0, None
+        for row in rows:
+            if row is not None and row[1] * 3.6 > band:
+                if run_length == 0:
+                    run_start = row[0]
+                run_length += 1
+                if run_length == MIN_READINGS["speeding"]:
+                    events.append(PenaltyEvent(occurred_at=run_start, penalty_type="speeding"))
+                    next_event_at = run_start + timedelta(seconds=SPEEDING_REPEAT_SECONDS)
+                elif repeats and run_length > MIN_READINGS["speeding"] and row[0] >= next_event_at:
+                    events.append(PenaltyEvent(occurred_at=next_event_at, penalty_type="speeding"))
+                    next_event_at += timedelta(seconds=SPEEDING_REPEAT_SECONDS)
+            else:
+                run_length = 0
     return events
 
 
@@ -135,6 +165,7 @@ def detect_events(points: list[TrackPoint]) -> list[PenaltyEvent]:
     events: list[PenaltyEvent] = []
     for segment in split_at_gaps(points):
         rows = readings(smoothed_speeds(segment))
-        for penalty_type in MIN_READINGS:
+        for penalty_type in ("hard_brake", "hard_acceleration"):
             events += find_events(penalty_type, rows)
+        events += find_speeding_events(rows)
     return sorted(events, key=lambda e: e.occurred_at)

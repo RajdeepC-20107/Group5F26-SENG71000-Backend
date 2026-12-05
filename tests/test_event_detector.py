@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from driverkarma.services.event_detector import detect_events, track_distance_m
+from driverkarma.services.event_detector import (
+    MAX_PLAUSIBLE_SPEED_KMH,
+    SPEEDING_BANDS_KMH,
+    SPEEDING_REPEAT_SECONDS,
+    detect_events,
+    track_distance_m,
+)
 from driverkarma.services.gpx_parser import GpxParser
 from track_builder import GENTLE_STOP, HARD_START, HARD_STOP, STEADY_50, at, track
 
@@ -56,18 +62,58 @@ def test_hard_start_is_one_hard_acceleration():
     assert found(track(HARD_START)) == [("hard_acceleration", at(30))]
 
 
-def test_sustained_speeding_is_one_event():
-    ramp_up = [80 + i * 2 for i in range(20)]      # passes 100 km/h at second 40
-    ramp_down = [120 - i * 2 for i in range(20)]
-    assert found(track([80] * 30 + ramp_up + [120] * 30 + ramp_down + [80] * 30)) == [("speeding", at(40))]
+def speeding(points):
+    """When each speeding event happened, in seconds from the start of the track"""
+    return [(t - at(0)).total_seconds() for typ, t in found(points) if typ == "speeding"]
+
+
+def speed_for(speed_kmh, seconds):
+    """Cruise at 80, climb to speed_kmh over 10 s, hold it for `seconds`, come back down to 80"""
+    ramp = [80 + (speed_kmh - 80) * i / 10 for i in range(10)]
+    return [80] * 20 + ramp + [speed_kmh] * seconds + ramp[::-1] + [80] * 20
 
 
 def test_brief_speeding_is_ignored():
-    assert found(track([99] * 30 + [101, 103, 103, 103, 101] + [99] * 30)) == []
+    assert speeding(track([99] * 30 + [101, 103, 103, 103, 101] + [99] * 30)) == []
 
 
-def test_speeding_for_ten_seconds_counts():
-    assert [t for t, _ in found(track([99] * 30 + [101] + [103] * 10 + [101] + [99] * 30))] == ["speeding"]
+def test_just_over_the_limit_is_one_event():
+    assert len(speeding(track([99] * 30 + [101] + [103] * 10 + [101] + [99] * 30))) == 1
+
+
+def test_each_speed_band_held_adds_an_event():
+    # Held for 10 s, so under 30 s over the limit: only the bands count.
+    # 130 is over 100 and 120; 150 is also over 140; 210 is over every band up to 200.
+    assert len(speeding(track(speed_for(130, 10)))) == 2
+    assert len(speeding(track(speed_for(150, 10)))) == 3
+    assert len(speeding(track(speed_for(210, 10)))) == len(SPEEDING_BANDS_KMH)
+
+
+def test_each_band_event_is_timed_when_that_band_was_crossed():
+    times = speeding(track(speed_for(150, 10)))
+    assert times == sorted(times) and len(set(times)) == 3
+
+
+def test_long_speeding_adds_an_event_every_30_seconds():
+    # 95 s just over the limit: the first event, then 30 s, 60 s and 90 s later
+    times = speeding(track([99] * 30 + [103] * 95 + [99] * 30))
+    assert len(times) == 4
+    assert [b - a for a, b in zip(times, times[1:])] == [SPEEDING_REPEAT_SECONDS] * 3
+
+
+def test_only_the_limit_repeats_over_time():
+    # 150 km/h for 90 s: over 100, 120, 140 (3) + every 30 s over 100 (3), not every 30 s per band
+    assert len(speeding(track(speed_for(150, 90)))) == 6
+
+
+def test_double_the_limit_costs_more_than_just_over_it():
+    assert len(speeding(track(speed_for(200, 20)))) > len(speeding(track(speed_for(101, 20)))) == 1
+
+
+def test_230_kmh_counts_as_real_speeding():
+    # Below the 250 km/h glitch cutoff, so it's measured, not thrown away
+    assert MAX_PLAUSIBLE_SPEED_KMH == 250
+    assert len(speeding(track(speed_for(230, 10)))) == len(SPEEDING_BANDS_KMH)
 
 
 def test_two_separate_hard_stops_are_two_events():
