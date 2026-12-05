@@ -11,6 +11,7 @@ class SavedDrive:
     start_time: datetime
     end_time: datetime
     track_object: str
+    distance_m: float | None
     size: int
     profile_score: int | None
 
@@ -22,6 +23,7 @@ class SavedDrive:
             "start_time": self.start_time,
             "end_time": self.end_time,
             "track_object": self.track_object,
+            "distance_m": self.distance_m,
             "size": self.size,
             "profile_score": self.profile_score,
         }

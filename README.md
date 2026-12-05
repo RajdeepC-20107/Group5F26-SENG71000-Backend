@@ -157,10 +157,13 @@ and saves the track, score and penalties.
 POST /users/1/drives
   file: drive.gpx
   penalties: [{"occurred_at": "2026-11-18T08:10:00Z", "penalty_type": "hard_brake"}]
+  distance_m: 12450.5
 ```
 Allowed `penalty_type` values: `hard_brake`, `hard_acceleration`, `sharp_turn`, `speeding`, `phone_use`.
 `penalties` is optional. Times must include a timezone (e.g. `Z` for UTC), and every penalty
 must fall inside the drive.
+`distance_m` is optional too: how far the drive went in metres, as measured by the app. It can't be negative,
+and drives uploaded without it have `null` distance.
 
 Response (`201 Created`):
 ```json
@@ -171,6 +174,7 @@ Response (`201 Created`):
   "start_time": "2026-11-18T08:00:00Z",
   "end_time": "2026-11-18T08:30:00Z",
   "track_object": "tracks/1/2f6c1e9a0b8d4c3e9f7a1b2c3d4e5f60.gpx",
+  "distance_m": 12450.5,
   "size": 908,
   "profile_score": 81
 }
