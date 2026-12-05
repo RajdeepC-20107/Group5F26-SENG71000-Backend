@@ -1,5 +1,5 @@
 from driverkarma.database import supabase
-from driverkarma.models.penalty import PenaltyUpload
+from driverkarma.models.penalty import PenaltyEvent
 
 
 class PenaltyDAO:
@@ -8,7 +8,7 @@ class PenaltyDAO:
     def __init__(self, client=supabase):
         self.client = client
 
-    def insert_many(self, score_id: int, penalties: list[PenaltyUpload]) -> None:
+    def insert_many(self, score_id: int, penalties: list[PenaltyEvent]) -> None:
         if not penalties:
             return
         self.client.table("Penalties").insert([
