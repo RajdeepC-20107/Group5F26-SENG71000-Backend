@@ -202,7 +202,7 @@ All of this happens on the backend, so Android and iOS always get the same score
 - The track is split wherever the phone stopped recording for more than 5 seconds; nothing is
   measured across a gap.
 - Speed is worked out over a short window (about 2 seconds) so GPS jitter mostly cancels out, and
-  readings no car could produce (over 200 km/h, or accelerating/braking harder than 8 m/s²) are
+  readings no car could produce (over 250 km/h, or accelerating/braking harder than 8 m/s²) are
   thrown away as GPS glitches.
 - A reading past a threshold only becomes an event when it lasts several readings in a row:
 
@@ -210,7 +210,18 @@ All of this happens on the backend, so Android and iOS always get the same score
   |---|---|---|
   | `hard_brake` | slowing by 3.5 m/s² or more (about 0.35 g) | 2 readings |
   | `hard_acceleration` | speeding up by 3 m/s² or more (about 0.3 g) | 2 readings |
-  | `speeding` | over 100 km/h (GPX has no speed limits, so this is a fixed cap) | 5 readings |
+  | `speeding` | over 100 km/h (GPX has no speed limits, so this is a fixed limit) | 5 readings |
+
+- Speeding is punished by **how fast** and **how long**:
+  - one `speeding` event for each band held: over 100, 120, 140, 160, 180 and 200 km/h
+  - one more for every 30 seconds spent over 100 km/h
+
+  | Speeding | Events |
+  |---|---|
+  | 103 km/h for 10 s | 1 |
+  | 150 km/h for 10 s | 3 (over 100, 120, 140) |
+  | 103 km/h for 95 s | 4 (1 + one each at 30, 60, 90 s) |
+  | 150 km/h for 90 s | 6 (3 bands + 3 for time) |
 
   Each event is saved with the time it started, so an appeal can point at the exact moment.
   `sharp_turn` and `phone_use` aren't detected yet.
