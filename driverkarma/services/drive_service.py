@@ -15,15 +15,15 @@ from driverkarma.daos.track_dao import TrackDAO
 from driverkarma.daos.track_storage import TrackStorage
 from driverkarma.daos.user_dao import UserDAO
 from driverkarma.models.drive import SavedDrive
-from driverkarma.models.penalty import parse_penalties
 from driverkarma.services.errors import ServiceError
+from driverkarma.services.event_detector import detect_events, track_distance_m
 from driverkarma.services.gpx_parser import GpxParser
 from driverkarma.services.scoring import calculate_score
 
 
 class DriveService:
     """Get and save driving score: receives a finished drive from the app as a GPX file,
-    scores it and saves the track, score and penalties"""
+    grades it from the GPS track alone and saves the track, score and penalties"""
 
     def __init__(
         self,
@@ -41,13 +41,9 @@ class DriveService:
         self.storage = storage or TrackStorage()
         self.parser = parser or GpxParser()
 
-    async def upload_drive(
-        self, user_id: int, file, penalties_json: str | None, distance_m: float | None = None
-    ) -> SavedDrive:
+    async def upload_drive(self, user_id: int, file, distance_m: float | None = None) -> SavedDrive:
         if not self.users.exists(user_id):
             raise ServiceError(404, "User not found")
-
-        penalty_events = parse_penalties(penalties_json)
 
         # Never use the client's filename: it could contain ../ or clash with another drive.
         # Vercel only allows writes to the temp dir, so the file is staged there while it's
@@ -63,23 +59,20 @@ class DriveService:
                     raise ServiceError(422, "GPX file is empty")
 
                 try:
-                    time_range = self.parser.parse_times(destination)
+                    points = self.parser.parse_points(destination)
                 except ValueError as e:
                     raise ServiceError(422, str(e))
-                if time_range is None:
+                if not points:
                     raise ServiceError(422, "GPX file has no track points with a <time>")
-                start_time, end_time = time_range
+                start_time, end_time = points[0].time, points[-1].time
                 if end_time <= start_time:
                     raise ServiceError(422, "GPX track must cover more than one moment in time")
 
-                for p in penalty_events:
-                    if not start_time <= p.occurred_at <= end_time:
-                        raise ServiceError(
-                            422,
-                            "Every penalty's occurred_at must be between the GPX track's first and last time",
-                        )
-
-                score, _notes = calculate_score(p.penalty_type for p in penalty_events)
+                # Grade the drive from its GPS track alone: find the penalty events, then
+                # score them against how far the track says the drive went
+                penalty_events = detect_events(points)
+                gpx_distance_m = track_distance_m(points)
+                score, _notes = calculate_score((p.penalty_type for p in penalty_events), gpx_distance_m)
 
                 try:
                     self.storage.upload(object_key, destination.read_bytes())
@@ -118,6 +111,8 @@ class DriveService:
             end_time=end_time,
             track_object=object_key,
             distance_m=distance_m,
+            gpx_distance_m=gpx_distance_m,
+            penalties=penalty_events,
             size=size,
             profile_score=profile_score,
         )

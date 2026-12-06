@@ -126,8 +126,9 @@ driverkarma/
 │   ├── auth_service.py         Logging in with a username or driver's licence number
 │   ├── score_history_service.py  A user's scores with their tracks and penalties
 │   ├── drive_service.py        Get and save driving score: checks, scores and saves an uploaded drive
-│   ├── gpx_parser.py           Reads a drive's start and end time from its GPX file
-│   ├── scoring.py              Penalty weights and the score calculation
+│   ├── gpx_parser.py           Reads a drive's track points (position and time) from its GPX file
+│   ├── event_detector.py       The grader: finds hard braking, hard acceleration and speeding in the track
+│   ├── scoring.py              Penalty weights and the score calculation (scaled by distance)
 │   ├── password_hasher.py      bcrypt password checks
 │   └── errors.py               ServiceError, turned into an HTTP error response in main.py
 ├── daos/                   The only code that talks to Supabase
@@ -145,25 +146,29 @@ driverkarma/
 |---|---|---|
 | POST | `/login` | Sign in with username or driver's license number and password |
 | GET | `/users/{user_id}/scores` | A user's scores with tracks and penalties |
-| POST | `/users/{user_id}/drives` | Upload a finished drive; the backend scores it and saves the track, score and penalties |
+| POST | `/users/{user_id}/drives` | Upload a finished drive's GPX file; the backend grades it and saves the track, score and penalties |
 | GET | `/users/{user_id}/drives/{track_id}/url` | A short-lived signed link to download the drive's GPX file |
 
 ### Uploading a drive
-The app sends the GPX file and the penalty events it detected as `multipart/form-data`.
-The backend calculates the score (rules in `driverkarma/services/scoring.py`), stores the GPX in Supabase Storage
-and saves the track, score and penalties.
+The app sends the GPX file as `multipart/form-data`. The backend grades the drive from the GPS track
+alone (see [How a drive is graded](#how-a-drive-is-graded)), stores the GPX in Supabase Storage and saves
+the track, score and the penalties it found.
 
 ```bash
 POST /users/1/drives
   file: drive.gpx
-  penalties: [{"occurred_at": "2026-11-18T08:10:00Z", "penalty_type": "hard_brake"}]
   distance_m: 12450.5
 ```
-Allowed `penalty_type` values: `hard_brake`, `hard_acceleration`, `sharp_turn`, `speeding`, `phone_use`.
-`penalties` is optional. Times must include a timezone (e.g. `Z` for UTC), and every penalty
-must fall inside the drive.
-`distance_m` is optional too: how far the drive went in metres, as measured by the app. It can't be negative,
-and drives uploaded without it have `null` distance.
+Every track point needs `lat`, `lon` and a `<time>`.
+`distance_m` is optional: how far the drive went in metres, as measured by the app. It's saved with the
+track but **not** used for the score. It can't be negative, and drives uploaded without it have `null` distance.
+
+The app doesn't send penalties: the backend finds them. A `penalties` field from an older app version is ignored.
+
+Test it with curl (with the server running):
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/users/1/drives -F "file=@samples/14-Oct-2026-2124.gpx"
+```
 
 Response (`201 Created`):
 ```json
@@ -174,17 +179,70 @@ Response (`201 Created`):
   "start_time": "2026-11-18T08:00:00Z",
   "end_time": "2026-11-18T08:30:00Z",
   "track_object": "tracks/1/2f6c1e9a0b8d4c3e9f7a1b2c3d4e5f60.gpx",
-  "distance_m": 12450.5,
+  "distance_m": 10050.0,
+  "gpx_distance_m": 10012.4,
+  "penalties": [{"occurred_at": "2026-11-18T08:10:00Z", "penalty_type": "hard_brake"}],
   "size": 908,
   "profile_score": 81
 }
 ```
 
 - `track_object` is the key inside the storage bucket, not a path on the server.
+- `gpx_distance_m` is how far the drive went according to the GPX track; this is the distance the score uses.
+- `penalties` are the events the grader found, also saved in the `Penalties` table.
 - `profile_score` is the user's new average across all their drives.
 - The file limit defaults to **4 MiB** (`MAX_GPX_BYTES`). Vercel rejects request bodies over
   4.5 MB before the app runs, so a longer drive returns `413 FUNCTION_PAYLOAD_TOO_LARGE`.
   Raise `MAX_GPX_BYTES` on a server without that cap (e.g. the VPS).
+
+### How a drive is graded
+All of this happens on the backend, so Android and iOS always get the same score for the same drive.
+
+**1. Find penalty events in the GPS track** (`driverkarma/services/event_detector.py`)
+- The track is split wherever the phone stopped recording for more than 5 seconds; nothing is
+  measured across a gap.
+- Speed is worked out over a short window (about 2 seconds) so GPS jitter mostly cancels out, and
+  readings no car could produce (over 250 km/h, or accelerating/braking harder than 8 m/s²) are
+  thrown away as GPS glitches.
+- A reading past a threshold only becomes an event when it lasts several readings in a row:
+
+  | Event | Threshold | Must last |
+  |---|---|---|
+  | `hard_brake` | slowing by 3.5 m/s² or more (about 0.35 g) | 2 readings |
+  | `hard_acceleration` | speeding up by 3 m/s² or more (about 0.3 g) | 2 readings |
+  | `speeding` | over 100 km/h (GPX has no speed limits, so this is a fixed limit) | 5 readings |
+
+- Speeding is punished by **how fast** and **how long**:
+  - one `speeding` event for each band held: over 100, 120, 140, 160, 180 and 200 km/h
+  - one more for every 30 seconds spent over 100 km/h
+
+  | Speeding | Events |
+  |---|---|
+  | 103 km/h for 10 s | 1 |
+  | 150 km/h for 10 s | 3 (over 100, 120, 140) |
+  | 103 km/h for 95 s | 4 (1 + one each at 30, 60, 90 s) |
+  | 150 km/h for 90 s | 6 (3 bands + 3 for time) |
+
+  Each event is saved with the time it started, so an appeal can point at the exact moment.
+  `sharp_turn` and `phone_use` aren't detected yet.
+
+**2. Score the events against the distance** (`driverkarma/services/scoring.py`)
+- Each event type has a weight: the points it costs per **10 km** of driving
+  (`hard_brake` 5, `hard_acceleration` 5, `speeding` 8).
+- `deduction = (sum of the weights) × (10 km ÷ distance driven)`, using the distance measured from the GPX.
+- Drives shorter than **5 km** count as 5 km, so one event on a very short trip can't wipe out the score.
+- `score = 100 − deduction`, rounded down (so any penalty costs at least 1 point), never below 0.
+
+| Drive | Events | Score |
+|---|---|---|
+| 10 km | 1 hard brake | 95 |
+| 2 km (counts as 5 km) | 1 hard brake | 90 |
+| 200 km | 40 hard brakes (same rate as 1 per 5 km) | 90 |
+| 200 km | 1 hard brake | 99 |
+
+All thresholds and weights are placeholders for the team to tune; each lives in one place at the top of
+its file. `scoring_notes` stay empty on upload; they're only filled in if a driver appeals and the appeal
+is denied.
 
 ### Downloading a drive
 The bucket is private, so use the signed-link endpoint rather than building a URL yourself:
