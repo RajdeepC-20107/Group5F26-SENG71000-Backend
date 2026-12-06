@@ -12,7 +12,7 @@ async def upload_drive(
     user_id: int,
     file: UploadFile = File(..., description="The drive's GPX file"),
 ):
-    """Upload a finished drive's GPX file; the backend zgrades it from the GPS track and saves
+    """Upload a finished drive's GPX file; the backend grades it from the GPS track and saves
     the track, score and the penalties it found"""
     saved = await drive_service.upload_drive(user_id, file)
     return saved.to_response()
