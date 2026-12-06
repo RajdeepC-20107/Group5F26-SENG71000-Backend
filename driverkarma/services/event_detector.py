@@ -26,6 +26,7 @@ MAX_GAP_SECONDS = 5          # a longer pause between two points splits the driv
 SPEED_WINDOW = 1             # points on each side used to smooth the speed (about 2 seconds)
 MAX_PLAUSIBLE_SPEED_KMH = 250    # faster than this is a GPS glitch (only hypercars go faster)
 MAX_PLAUSIBLE_ACCEL_MS2 = 8.0    # harder than this is a glitch (1 g is about 9.8 m/s²)
+REQUIRED_GPS_OFFSET = 5     # fewer meters than this likely means the phone just shook or moved
 
 # --- What counts as a penalty event ---------------------------------------------------
 HARD_BRAKE_MS2 = -3.5        # slowing down by 3.5 m/s every second (about 0.35 g)
@@ -148,16 +149,31 @@ def find_speeding_events(rows: list[tuple[datetime, float, float] | None]) -> li
 
 
 def track_distance_m(points: list[TrackPoint]) -> float:
-    """How far the drive went, in metres: the sum of the distances between consecutive points.
-    A jump faster than MAX_PLAUSIBLE_SPEED_KMH is a GPS glitch and isn't counted.
-    Distance across a gap is counted, because the car still travelled it."""
+    """Sum distances between qualifying points, skipping small GPS offsets
+    and segments whose implied speed exceeds the maximum.
+    """
+    if len(points) < 2:
+        return 0.0
+
     total = 0.0
-    for a, b in zip(points, points[1:]):
-        seconds = (b.time - a.time).total_seconds()
-        metres = distance_m(a, b)
+    anchor = points[0]
+
+    for point in points[1:]:
+        metres = distance_m(anchor, point)
+
+        if metres <= REQUIRED_GPS_OFFSET:
+            continue
+
+        seconds = (point.time - anchor.time).total_seconds()
         if seconds > 0 and metres / seconds * 3.6 <= MAX_PLAUSIBLE_SPEED_KMH:
             total += metres
+
+        # Match Kotlin: advance the anchor once the offset threshold is exceeded,
+        # even if the segment fails the speed check.
+        anchor = point
+
     return total
+
 
 
 def detect_events(points: list[TrackPoint]) -> list[PenaltyEvent]:

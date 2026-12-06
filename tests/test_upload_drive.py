@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from driverkarma.config import STORAGE_BUCKET
@@ -24,12 +25,9 @@ def gpx(points: list[str]) -> bytes:
     ).encode()
 
 
-def upload(client: TestClient, user_id=1, content: bytes | None = None, filename="drive.gpx", distance_m=None, data=None):
+def upload(client: TestClient, user_id=1, content: bytes | None = None, filename="drive.gpx", data=None):
     files = {"file": (filename, content if content is not None else SAMPLE_GPX.read_bytes(), "application/gpx+xml")}
-    data = dict(data or {})
-    if distance_m is not None:
-        data["distance_m"] = str(distance_m)
-    return client.post(f"/users/{user_id}/drives", files=files, data=data)
+    return client.post(f"/users/{user_id}/drives", files=files, data=data or {})
 
 
 def parse_time(value: str) -> datetime:
@@ -67,7 +65,7 @@ def test_upload_drive(client: TestClient):
         # sample_drive.gpx is a calm drive: nothing to penalise
         assert body["score"] == MAX_SCORE
         assert body["penalties"] == []
-        assert body["gpx_distance_m"] > 0
+        assert body["distance_m"] == pytest.approx(2058.265, abs=0.5)
         assert body["profile_score"] is not None
         assert "scoring_notes" not in body
         # Drive times come from the GPX file, not from the client
@@ -105,7 +103,8 @@ def test_upload_drive_grades_from_the_gpx(client: TestClient):
         assert parse_time(body["penalties"][0]["occurred_at"]) == at(60)
 
         # About 1 km, so it's scored as the 5 km minimum: the brake costs twice its 10 km weight
-        assert body["gpx_distance_m"] < MIN_SCORING_DISTANCE_M
+        assert body["distance_m"] < MIN_SCORING_DISTANCE_M
+        assert body["distance_m"] == pytest.approx(833.784, abs=0.5)
         expected = MAX_SCORE - PENALTY_WEIGHTS["hard_brake"] * REFERENCE_DISTANCE_M // MIN_SCORING_DISTANCE_M
         assert body["score"] == expected
 
@@ -139,48 +138,25 @@ def test_upload_drive_ignores_penalties_sent_by_the_app(client: TestClient):
         restore_profile_score(1, original_profile_score)
 
 
-def test_upload_drive_with_distance(client: TestClient):
+def test_upload_drive_returns_computed_distance(client: TestClient):
+    """Distance is computed from the GPX on the backend (not accepted from the client) and persisted."""
     original_profile_score = profile_score()
 
-    response = upload(client, distance_m=12450.5)
+    response = upload(client)  # uses SAMPLE_GPX
     body = response.json()
 
     try:
         assert response.status_code == 201
-        assert body["distance_m"] == 12450.5
+        assert body["distance_m"] == pytest.approx(2058.265, abs=0.5)
 
-        # The distance is saved with the track and comes back in the scores endpoint
+        # The computed distance is saved with the track and comes back in the scores endpoint
         scores = client.get("/users/1/scores").json()
         uploaded = [s for s in scores if s["score_id"] == body["score_id"]]
-        assert uploaded[0]["Tracks"]["distance_m"] == 12450.5
+        assert uploaded[0]["Tracks"]["distance_m"] == pytest.approx(2058.265, abs=0.5)
     finally:
         if response.status_code == 201:
             remove_drive(body)
         restore_profile_score(1, original_profile_score)
-
-
-def test_upload_drive_without_distance(client: TestClient):
-    original_profile_score = profile_score()
-
-    response = upload(client)
-    body = response.json()
-
-    try:
-        assert response.status_code == 201
-        assert body["distance_m"] is None
-
-        scores = client.get("/users/1/scores").json()
-        uploaded = [s for s in scores if s["score_id"] == body["score_id"]]
-        assert uploaded[0]["Tracks"]["distance_m"] is None
-    finally:
-        if response.status_code == 201:
-            remove_drive(body)
-        restore_profile_score(1, original_profile_score)
-
-
-def test_upload_drive_negative_distance(client: TestClient):
-    response = upload(client, distance_m=-5)
-    assert response.status_code == 422
 
 
 def test_get_track_url(client: TestClient):
