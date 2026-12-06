@@ -13,7 +13,7 @@ class SavedDrive:
     start_time: datetime
     end_time: datetime
     track_object: str
-    distance_m: float | None        # as measured by the app, if it sent one
+    distance_m: float | None   # as measured by the backend
     penalties: list[PenaltyEvent]   # what the grader found in the GPX track
     size: int
     profile_score: int | None
